@@ -1644,6 +1644,7 @@ iterates marked, fixed colour scales and physical time in movies.
 | The core-flow model is wrong at B2 by its inertial error (N^(−1/3) ≈ 0.05 at N 540) | report the model error separately; the 3-D core at moderate N with continuation in N (1.9d) measures it; the 5–10 % B2 tolerance stays |
 | The core-flow coarse space (2b.4) does not cut iterations | 2b.0's spectrum decides first; fall back to recycling (2b.5) and batching (2b.7), and record the negative result *Happened (#188)*: recorded in docs/physics/numerics.md; the smaller global damping rate took its place |
 | A new optimisation lands only on one side of the floor stack (JAX 0.7.2 in CI since #305, newer locally) | run the floor stack locally before a numerics PR (Section 9); #151 is the precedent; JAX 0.6.2 was dropped because its CUDA build crashes on the thermal step (#305) |
+| A floating-point test that is exact for one evaluation order only (GPU reductions are reordered per process by autotuning) | write it with the rounding of every order it may see; the RK3 channel's NaN of 2026-12-04 (`fix/rk3-stage-nonfinite`) was SOLVAX's `abs(sum b) <= 1.0 * sum abs(b)` on a one-signed round-off source; the A100 is where it shows, the CPU never does |
 
 ---
 

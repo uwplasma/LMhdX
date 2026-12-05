@@ -238,7 +238,7 @@ def _steady(problem: Problem, solver: Solver, method: str) -> Solution:
             found.residual_norm,
         )
     # The compiled solve marks a miss with NaN, the only signal a trace can carry; outside a trace it is an error.
-    if not is_traced(velocity, residual) and not bool(jnp.isfinite(velocity[0].data).all()):
+    if not is_traced(velocity, residual) and not all(np.isfinite(np.asarray(v.data)).all() for v in velocity):
         raise RuntimeError(f"the steady solve did not converge (residual {float(residual):.1e})")
     drive = kernel.forcing[0] if forcing is None else forcing[0]
     if unit:
@@ -479,19 +479,22 @@ def _transient(problem: Problem, solver: Solver, start, output, record, scheme=E
     cell = Field(jnp.zeros(kernel.grid.shape, velocity[0].dtype), (CENTER,) * 3, kernel.grid)
 
     def step(state, steps):
-        run = advance(
-            kernel,
-            steps,
-            state.velocity,
-            viscous=viscous,
-            scheme=scheme,
-            checkpoint=solver.checkpoint,
-            pressure=state.pressure,
-            time=state.time,
-            dt=solver.dt if controlled else None,
-            cfl=solver.cfl,
-            statistics=state.statistics or False,
-        )
+        try:
+            run = advance(
+                kernel,
+                steps,
+                state.velocity,
+                viscous=viscous,
+                scheme=scheme,
+                checkpoint=solver.checkpoint,
+                pressure=state.pressure,
+                time=state.time,
+                dt=solver.dt if controlled else None,
+                cfl=solver.cfl,
+                statistics=state.statistics or False,
+            )
+        except NumericalFailure as failure:  # the chunk is rejected below from its series, its state written
+            run = failure.trajectory
         history = {
             "divergence": run.divergence_residual,
             "kinetic_energy": run.kinetic_energy,

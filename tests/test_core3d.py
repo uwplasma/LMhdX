@@ -8,6 +8,7 @@ reaching it by projection steps checks the step against the steady solve, and
 """
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -40,6 +41,7 @@ from hartmax.grid import (
     wall_resolving_faces,
 )
 from hartmax.ops import divergence, face_gradient
+from hartmax.solver import NumericalFailure
 from validation.shercliff import flow_rate
 
 # Physics validation rather than unit checks: the channel cases integrate to a
@@ -542,6 +544,90 @@ def test_a_flow_that_is_solenoidal_to_round_off_takes_no_pressure_iteration():
     run = advance(problem, 5, viscous=problem.viscous_factorizations())
     assert int(jnp.max(run.stage_iterations)) == 0 and float(jnp.max(run.stage_residual)) == 0.0
     assert all(bool(jnp.all(jnp.isfinite(field.data))) for field in run.velocity)
+
+
+def test_a_non_finite_stage_reports_itself(monkeypatch):
+    """A NaN reaching the stage is rejected by its solve, not zeroed with the round-off divergence.
+
+    On an A100 the closed RK3 channel went NaN in some processes while every stage read converged in
+    no iterations at residual 0: the noise threshold had turned the NaN source into zeros. A stage solve
+    that is rejected reads NaN whatever its residual, and a step is not finite if any component is not.
+    """
+    import solvax
+
+    import hartmax.core3d as core3d
+
+    def channel(nz):
+        grid = Grid(uniform_faces(4, 0.0, 2.0), uniform_faces(4, 0.0, 2.0), uniform_faces(nz, -1.0, 1.0))
+        return ChannelProblem(grid, (PERIODIC_X, PERIODIC_X, WALL), magnetic_field=(0.0, 0.0, 20.0), dt=2e-3)
+
+    problem = channel(6)
+    rest = zero_velocity(problem)
+    broken = (rest[0], rest[1].replace_data(rest[1].data.at[1, 1, 2].set(jnp.nan)), rest[2])
+    info = core3d._advance_momentum(broken, rest, problem, problem.viscous_factorizations())[2]
+    assert not bool(info.converged) and np.isnan(float(info.residual))
+    with pytest.raises(NumericalFailure, match="not finite from step 1"):  # outside a trace a NaN run raises
+        advance(problem, 2, broken, viscous=problem.viscous_factorizations(RK3), scheme=RK3)
+    run = jax.jit(lambda v: advance(problem, 2, v, viscous=problem.viscous_factorizations(RK3), scheme=RK3))(
+        broken
+    )
+    assert np.all(np.isnan(np.asarray(run.stage_residual))) and not np.any(np.asarray(run.finite))
+
+    solve_exact, step = solvax.FastDiagonalSchur.solve_exact, core3d._step
+
+    def rejected(self, *args, **kwargs):
+        x, found = solve_exact(self, *args, **kwargs)
+        return x, found._replace(converged=jnp.asarray(False))
+
+    monkeypatch.setattr(solvax.FastDiagonalSchur, "solve_exact", rejected)
+    assert np.isnan(np.asarray(advance(channel(7), 1).stage_residual)).all()
+    monkeypatch.setattr(solvax.FastDiagonalSchur, "solve_exact", solve_exact)
+
+    def broken_w(*args, **kwargs):
+        (u, v, w), *rest = step(*args, **kwargs)
+        return ((u, v, w.replace_data(w.data * jnp.nan)), *rest)
+
+    monkeypatch.setattr(core3d, "_step", broken_w)
+    with pytest.raises(NumericalFailure) as caught:
+        advance(channel(8), 1)
+    assert not np.asarray(caught.value.trajectory.finite).any()
+
+
+class _OtherOrders:
+    """``jax.numpy`` in SOLVAX with ``sum`` added left to right and ``abs`` reversed: its compatibility test's
+    two sums reduced in opposite orders, as a GPU may reduce them."""
+
+    def __getattr__(self, name):
+        return getattr(jnp, name)
+
+    @staticmethod
+    def sum(x):
+        return functools.reduce(lambda a, b: a + b, list(jnp.ravel(x)))
+
+    @staticmethod
+    def abs(x):
+        return jnp.flip(jnp.abs(x))
+
+
+def test_the_closed_stage_accepts_its_sums_in_any_order(monkeypatch):
+    """A one-signed source is compatible to rounding, whatever order SOLVAX reduces ``sum b`` and ``sum |b|`` in.
+
+    b = (e, e, e, 1, 0, ...), e = 2^-53: left to right ``|sum b| = 1 + 2^-51``, reversed ``sum |b| = 1``. At
+    ``defect_rtol=1.0`` (SOLVAX 0.37) the converged stage came back NaN, as an A100 did on round-off.
+    """
+    import solvax
+
+    from hartmax.core3d import _stage
+
+    grid = Grid(uniform_faces(4, 0.0, 2.0), uniform_faces(4, 0.0, 2.0), uniform_faces(4, -1.0, 1.0))
+    problem = ChannelProblem(grid, (PERIODIC_X, PERIODIC_X, WALL), magnetic_field=(0.0, 0.0, 20.0), dt=2e-3)
+    shifts = tuple(1.0 + problem.dt * rate for rate in problem.implicit_damping_rates)
+    solve = _stage(grid, problem.conditions, problem.pressure_conditions, shifts, 0.0, None)[3]
+    source = jnp.zeros(grid.shape).at[0, 0, :].set(jnp.array([2.0**-53] * 3 + [1.0]))
+    monkeypatch.setattr(solvax.separable, "jnp", _OtherOrders())
+    for sign in (1.0, -1.0):
+        flux, info = solve(sign * source)
+        assert bool(info.converged) and bool(jnp.all(jnp.isfinite(flux)))
 
 
 def test_the_last_pressure_starts_the_stage_and_a_zero_right_hand_side_drops_it():

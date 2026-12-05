@@ -1075,9 +1075,9 @@ def _step(velocity, problem, factorization, viscous, scheme, force, time, pressu
         )
         solves.append(info)
         time = time + (weights[0] + weights[1]) * (problem.dt if dynamic is None else dynamic[0])
-    iterations, residual = (
-        jnp.stack([getattr(i, name) for i in solves]) for name in ("iterations", "residual")
-    )
+    iterations = jnp.stack([i.iterations for i in solves])
+    # A rejected stage solve reads NaN: its iterations and residual alone looked converged.
+    residual = jnp.stack([jnp.where(i.converged, i.residual, jnp.nan) for i in solves])
     return velocity, pressure, potential, (jnp.sum(iterations), jnp.max(residual))
 
 
@@ -1119,12 +1119,15 @@ def _stage(grid, conditions, scalar, shifts, coefficient, viscous):
         volumes = functools.reduce(jnp.multiply, (jnp.asarray(w, schur.volumes.dtype) for w in widths))
         if not open_axes:
             # The right-hand side's mean is the wall flux, zero by construction: no relative compatibility test.
+            # |sum b| <= sum |b| is exact, but a GPU may sum the two in different orders, and a one-signed round-off
+            # source then failed it at 1.0 (a converged solve came back NaN). Each sum is within (n - 1) u sum |b|
+            # of exact in any order, u = eps / 2: 2 n eps is about twice the two together, conservative.
             return dataclasses.replace(schur, volumes=volumes).solve_exact(
                 rhs,
                 gradient=gradient,
                 divergence=lambda fields: divergence(constrained(fields)).data,
                 helmholtz=inverse,
-                defect_rtol=1.0,
+                defect_rtol=1.0 + 2.0 * rhs.size * float(jnp.finfo(rhs.dtype).eps),
                 x0=x0,
                 rtol=rtol,
             )
@@ -1255,7 +1258,8 @@ def _advance_momentum(
     source = -divergence(predicted).data
     # A divergence under the field's round-off is noise, and CG started on noise can break down.
     scale = sum(jnp.max(jnp.abs(w.data)) / np.min(grid.widths[a]) for a, w in enumerate(predicted))
-    source = jnp.where(jnp.abs(source) > 16 * jnp.finfo(source.dtype).eps * scale, source, 0.0)
+    # Written so a NaN stays: zeroed, it made a non-finite stage read as converged in no iterations.
+    source = jnp.where(jnp.abs(source) <= 16 * jnp.finfo(source.dtype).eps * scale, 0.0, source)
     stage = (explicit + previous) * dt
     # A right-hand side of exactly zero has the tolerance rtol |rhs| = 0, which no guess meets: drop it there.
     guess = (
@@ -1725,7 +1729,9 @@ def advance(
     ``viscous`` and ``force(t)`` are those of :func:`step`. ``pressure``, a run's last (zero if omitted),
     starts the first solve: with it a run in chunks is the run in one, bit for bit.
 
-    Without ``dt`` or ``cfl`` the run is compiled at the problem's fixed step and takes every step. A passed
+    Without ``dt`` or ``cfl`` the run is compiled at the problem's fixed step and takes every step; outside a
+    trace, one that ends non-finite raises :class:`~hartmax.solver.NumericalFailure` naming its first non-finite
+    step, with the run as its ``trajectory`` (traced, ``Trajectory.finite`` records it). A passed
     ``dt`` is an argument of the compiled run, so a new step does not compile again, and the factorizations
     are reshifted to it in the trace. With ``cfl`` each step
     is ``min(dt, courant_step(velocity, scheme, cfl))``: ``cfl`` is the fraction of the scheme's
@@ -1765,7 +1771,15 @@ def advance(
     if statistics is True:
         zero = jnp.zeros((), velocity[0].dtype)
         statistics = jax.tree.map(jnp.zeros_like, plane_averages(velocity, problem)) | {"time": zero}
-    return run(velocity, time, pressure, dt, statistics or None)
+    found = run(velocity, time, pressure, dt, statistics or None)
+    finite = None if dynamic or is_traced(found.finite) else np.asarray(found.finite)  # a copy, not a program
+    if finite is not None and not finite.all():  # a fixed step does not hold the last finite state
+        from .solver import NumericalFailure
+
+        failure = NumericalFailure(f"the run is not finite from step {int(finite.argmin()) + 1}")
+        failure.trajectory = found
+        raise failure
+    return found
 
 
 def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoint, dynamic=False, cfl=None):
@@ -1779,7 +1793,8 @@ def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoin
             updated, pressure, potential, solves = _step(
                 velocity, problem, factorization, viscous, scheme, force, now, pressure
             )
-            dt, finite = jnp.asarray(problem.dt, now.dtype), jnp.all(jnp.isfinite(updated[0].data))
+            dt = jnp.asarray(problem.dt, now.dtype)
+            finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(f.data)) for f in updated]))
             now = now + problem.dt
         else:  # a step that would end non-finite is not taken, nor is any after it: the run holds there
             dt = largest
