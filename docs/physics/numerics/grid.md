@@ -102,6 +102,29 @@ option of the polar factorization). It has no inner Krylov iteration and is symm
   and the conducting pipe reaches second order under joint refinement.
 - Where two conducting walls meet, the corner node joins the sheets in series. A rank-four Woodbury correction per
   mode of the third axis removes the conduction that the Kronecker sum would give the corner edge.
+- A closed box may have thin walls on all six faces. The Kronecker sum of the three walled axes is then the
+  operator everywhere except on the twelve edges, which it lets conduct along themselves at $c_a c_b$, a wire of
+  no area that does not vanish under refinement. That term is not diagonal in any one axis's eigenbasis, which is
+  why the per-mode correction needs one axis without walls. It lives on the $4(N_x+N_y+N_z+6)$ edge nodes only,
+  so one Woodbury gain on them, built once from one fast solve per edge node, removes it exactly: a solve is two
+  fast solves, as with two walled axes. Each corner keeps its link to one edge node, in both directions, and hangs
+  from it as a leaf with no current, so the operator stays symmetric in the measure of the unknowns. With one ratio
+  on all walls the result matches the wall network assembled link by link to $10^{-13}$; unequal ratios lose
+  digits with their contrast ($2.4\times10^{-9}$ at a contrast of $5\times10^4$, which one float64 defect
+  correction removes). It converges at second order on cells, sheets and edges, closes charge and the ohmic
+  identity to round-off, and tends to the insulating box linearly in $c$ and to equipotential walls as $1/c$.
+  Preconditioned CG on the same operator with the Kronecker sum as preconditioner took 19 to 172 iterations for
+  $c$ from 0.01 to 50 on $32^3$.
+- The closed box solves in float64 only. The correction's conditioning grows like $c/h$: in float32 the error was
+  $8\times10^{-4}$ at $c=1$ on $32^3$ (against $10^{-6}$ with two walled axes), and with ratios (50, $10^{-3}$, 1)
+  float32 and `precision="mixed"` were wrong by orders of magnitude, so both are refused.
+- Derivatives in a wall ratio come from the assembled operator, $dx = A^{-1}(db - dA\,x)$, through
+  `jax.lax.custom_linear_solve`: exact at every order, forward and reverse, on one, two or three walled axes. The
+  eigenbases and the edge gain only solve with $A$ and carry no derivative.
+- Setup builds the edge gain from one fast solve per edge node. Measured on one A100 (float64, tanh 2.5,
+  compilation included): 10 s and 3.9 GiB at $96^3$, 8 s and 8.5 GiB at $128^3$, 15 s and 16.8 GiB at
+  $192^3$, 32 s and 16.1 GiB at $256^3$ (a block holds at most $2^{28}$ unknowns, so memory stops growing past
+  $192^3$ and time grows as the number of edge nodes times one solve). On a laptop CPU $64^3$ takes 3 s and 1.7 GB, $96^3$ 10 s and 4.7 GB.
 - The half-cell current into a sheet carries no electromotive force, so it exerts no Lorentz force.
   `hartmax.core3d.electric_state` closes the wall faces before it forms the force. Without that, conducting side walls in
   a uniform field left the steady operator asymmetric by 1.1e-3 at Ha 20. Closing the faces moves the flow rate by at

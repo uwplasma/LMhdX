@@ -62,7 +62,7 @@ results, states each model's required evidence, claim and gate.
 | Inertialess core-flow model | within 0.19 % of TM-228; ALEX B2 open | {ref}`GCI <gci-section>` |
 | Heated duct in a fringe (Mistrangelo et al. 2025) | Case 1 holds on 6 of 11 figures; Case 2 reported | [Mistrangelo benchmark](mistrangelo.md) |
 | Turbulent spanwise-field channel | Ucl within 1 %; Re_tau 8.7 % high at 64³, 1.7 % high at 160³; scheduled tier only | [turbulent channel](channel_turbulence.md) |
-| Heated cube in a horizontal field, Ha 100 (plan H5.5) | insulating walls within 0.03 % of phi-PICT and 0.10 % of Krasnov et al. after extrapolation; field-free run time-dependent, reported; conducting walls not run | {ref}`heated cube <magnetoconvection-box>` |
+| Heated cube in a horizontal field, Ha 100 (plan H5.5) | insulating walls within 0.03 % of phi-PICT and 0.10 % of Krasnov et al. after extrapolation; field-free run time-dependent, reported; $c_w$ 0.01 to 50 on all six walls within 0.17 % of phi-PICT, within 0.16 % of Krasnov et al. except 0.83 % at $c_w=1$ | {ref}`heated cube <magnetoconvection-box>` |
 | Thermal step | verified: second order in space (RMS), first order in time | [code verification](verification.md) |
 | Periodic Q2D | verified; Tithof Re_c met; Sommeria C met only for Re_α ≥ 28 | [Q2D anchors](q2d.md) |
 
@@ -289,6 +289,10 @@ in float64 on one A100 per run.
 | Case | 32³ | 48³ | 64³ | 96³ | Extrapolated | phi-PICT | Krasnov et al. |
 |---|---|---|---|---|---|---|---|
 | $Ha=100$, $c_w=0$, steady | 3.2230 | 3.2352 | 3.2386 | 3.2407 | 3.2419 (order 2.44, GCI 0.05 %) | 3.241 (+0.03 %) | 3.245 (−0.10 %) |
+| $Ha=100$, $c_w=0.01$, steady | 3.0308 | 3.0375 | 3.0394 | 3.0405 | 3.0412 (order 2.48, GCI 0.03 %) | 3.040 (+0.04 %) | 3.046 (−0.16 %) |
+| $Ha=100$, $c_w=0.1$, steady | 2.2830 | 2.2810 | 2.2801 | 2.2794 | 2.2788 (order 1.78, GCI 0.04 %) | 2.276 (+0.12 %) | 2.277 (+0.08 %) |
+| $Ha=100$, $c_w=1$, steady | 1.5452 | 1.5421 | 1.5411 | 1.5403 | 1.5397 (order 1.99, GCI 0.05 %) | 1.537 (+0.17 %) | 1.527 (+0.83 %) |
+| $Ha=100$, $c_w=50$, steady | 1.3937 | 1.3912 | 1.3903 | 1.3897 | 1.3892 (order 2.01, GCI 0.04 %) | 1.387 (+0.16 %) | 1.390 (−0.06 %) |
 | No field, time mean over $50\le t\le400$ | 3.296 ± 0.047 | 3.314 ± 0.032 | 3.333 ± 0.016 | 3.328 ± 0.024 | – | 3.359 (−0.9 %) | 3.331 (−0.1 %) |
 
 - **Insulating walls.** The run is steady by $t=40$, its hot- and cold-wall values agree to round-off and halving
@@ -298,8 +302,23 @@ in float64 on one A100 per run.
   standard deviation), and the two walls agree only on average, to $3\times10^{-4}$. The row is reported, not
   gated: the 64³ and 96³ means are within 0.1 % of Krasnov et al.'s value, inside their sampling spread. phi-PICT
   averages $30\le t\le40$, and that window gives 3.346 on both 64³ and 96³.
-- **Conducting walls** ($c_w$ 0.01, 0.1, 1 and 50) are not run. They need thin walls on all three axes, and
-  HARTMAX's thin-wall factorization closes at most two.
+- **Conducting walls.** All six walls are thin walls of the same $c_w$
+  ([thin and resolved conducting walls](../physics/numerics/grid.md)). Every run is steady by $t=42$ with the two
+  walls equal to round-off, and no step is non-finite; halving the step changes Nu by $5\times10^{-10}$ and
+  $1.1\times10^{-9}$ on 48³ at $c_w$ 1 and 50. The extrapolated values and GCIs are computed from the unrounded
+  records; the observed orders are poorly determined (rounding the inputs to four digits moves them anywhere in
+  1.0–3.1), so the GCI is a guide, not a bound. The hot-wall and volume Nusselt numbers extrapolate to within
+  $2\times10^{-5}$ of each other on every row. Within 0.16 % of Krasnov et al.'s values except at $c_w=1$, 0.83 %
+  above, where the two references themselves differ by 0.65 %.
+- **An unexplained systematic difference from phi-PICT.** On its own 64³ mesh phi-PICT is 0.07 % above HARTMAX with
+  insulating walls (and 0.02 % at $c_w=0.01$), but 0.18, 0.26 and 0.24 % below it at $c_w$ = 0.1, 1 and 50;
+  extrapolated, HARTMAX is above phi-PICT by 0.12–0.17 % on those rows. The sign changes once the walls carry
+  current, which mesh spread does not explain. The two codes treat the wall differently where two walls meet
+  (here a thin sheet whose edges join two sheets in series and conduct nothing along themselves); that is a
+  candidate, not a finding.
+- **Cost.** The step costs the same as with insulating walls (30.2, 29.3, 32.1 and 33.3 ms on 96³ against 30.1).
+  Building the factorization adds the setup measured in
+  [thin and resolved conducting walls](../physics/numerics/grid.md).
 
 ## Test gates
 
@@ -324,7 +343,7 @@ acceptance.
 | Inertialess core-flow model (`validation.coreflow`) | Walker's thin-wall limits at second order, symmetry, adjoint, ANL excess against TM-228 | ANL excess within 0.19 % of TM-228; ALEX B2 against experiment open (plan 4.3) |
 | Heated conducting duct in a fringe, Mistrangelo et al. 2025 ([page](mistrangelo.md), plan 5.4, ADR 0009) | frozen specification with printed, inferred and pinned values; Case 1's developed section with the steel resolved on both axes | specification frozen; the section meets the printed gradient by construction (the wall's ratio is fitted to it), and its core meets Figure 13's analytical markers within the digitizing uncertainty, 0.6 % low on average (the jets' flanks are reported, not gated); Case 1's conjugate, buoyant, open-duct gate (5.4e) holds on 6 of its 11 figures; the misses are numerical at the heater's leading edge and in the jets, under 1 % at one jet's peak, from the inputs, and the inlet upstream, with points too uncertain to gate; Case 2 (5.4f) is reported. With a disturbance of 1e-4 u₀ before the heater its rolls start where the codes' do and Nu, the axis temperature and the wall temperature lie in the codes' band; unseeded, the rolls start later |
 | Turbulent spanwise-field channel, Krasnov, Zikanov and Boeck 2011 Table 1 ([page](channel_turbulence.md), plan H5.1) | Re 6667, Ha 30, 64³, burn-in 200 and a window of 200, wall shear against mean drive, time step halved | Ucl within 1 % of the spectral value; Re_tau 8.7 % high at 64³ (333.4 against 306.69), not within the 2 % gate, not the time step, and falling with resolution on a GPU: +9.0, +6.3 and +3.2 % at 64³, 96³ and 128³, and +1.7 % at 160³ at half the step; scheduled tier only |
-| Heated cube in a horizontal field, Becktepe et al. 2026 Table 8 ({ref}`section <magnetoconvection-box>`, plan H5.5) | Ra 1e5, Pr 0.0321, Ha 100, 32³ to 96³ tanh meshes, run to steady or to t = 400, both walls' Nu | c_w 0: 3.2419 extrapolated (GCI 0.05 %), +0.03 % from phi-PICT and −0.10 % from Krasnov et al.; no field: time-dependent, mean 3.328 ± 0.024 on 96³, not gated; c_w > 0 needs thin walls on three axes, not run; GPU run, not in CI |
+| Heated cube in a horizontal field, Becktepe et al. 2026 Table 8 ({ref}`section <magnetoconvection-box>`, plan H5.5) | Ra 1e5, Pr 0.0321, Ha 100, 32³ to 96³ tanh meshes, run to steady or to t = 400, both walls' Nu | c_w 0: 3.2419 extrapolated (GCI 0.05 %), +0.03 % from phi-PICT and −0.10 % from Krasnov et al.; no field: time-dependent, mean 3.328 ± 0.024 on 96³, not gated; c_w 0.01 / 0.1 / 1 / 50 on all six walls: 3.0412 / 2.2788 / 1.5397 / 1.3892 extrapolated, +0.04 to +0.17 % from phi-PICT, −0.16 / +0.08 / +0.83 / −0.06 % from Krasnov et al.; GPU run, not in CI |
 | Thermal step, term by term and in time ([code verification](verification.md), `validation/verification.py`) | a manufactured solution for each term and for all at once, conducting walls included | every term second order in RMS on meshes to 64 or 128 cells; first order in time, the explicit force's error not growing with the field |
 | Periodic Q2D | analytical decay, energy identity, spectral incompressibility, spatial refinement, CPU/GPU parity | verified for the documented SM82 model and numerical gates; Tithof et al. 2017 critical Re within 1.2 % (row 15), vortex-lattice C in 3–7 only for Re_α ≥ 28 (row 13), see [Q2D anchors](q2d.md) |
 

@@ -8,9 +8,8 @@ temperature gradient are mutually orthogonal. Lengths are in the side ``L``, vel
 
 The references are the two columns of Becktepe et al. (arXiv:2611.18008, Appendix B.1.5, Table 8): the phi-PICT
 result and the value it quotes from Krasnov, Akhtari, Zikanov & Schumacher (J. Comput. Phys. 474:111784, 2023)
-for a uniform wall conductance ratio on all six walls. HARTMAX's thin wall closes at most two axes
-(:func:`hartmax.poisson.fast_diagonal_thin_wall_poisson`), so only the field-free and the insulating (``c_w = 0``)
-rows can be run; :data:`REFERENCES` keeps all six.
+for a uniform wall conductance ratio on all six walls, thin walls on all three axes
+(:func:`hartmax.poisson.fast_diagonal_thin_wall_poisson`); :data:`REFERENCES` keeps all six rows.
 
 Each run starts at rest from the conduction profile and advances under RK3 with central transport of momentum and
 heat. It stops when the hot-wall Nusselt number has moved by under ``1e-5`` relative over ten time units, else at
@@ -19,10 +18,11 @@ heat. It stops when the hot-wall Nusselt number has moved by under ``1e-5`` rela
 ``x``, so a steady run's two walls agree to round-off; a time-dependent run's agree only on average, and
 :func:`observed` takes its mean from ``t = 50`` on.
 
-``python -m validation.magnetoconvection_box CELLS HA OUT [CFL [SECONDS]]`` runs one case and writes
-``OUT/box_<HA>_<CELLS>_cfl<CFL>.json`` with its history; ``python -m validation.magnetoconvection_box table RECORD...``
-prints the comparison and the three-mesh extrapolation (:func:`validation.gci.grid_convergence`). On one A100 the
-96-cell runs take 1.8 minutes at Ha 100 (steady by ``t = 40``) and 30 minutes without a field (to ``t = 400``).
+``python -m validation.magnetoconvection_box CELLS HA OUT [CFL [SECONDS [C_W]]]`` runs one case and writes
+``OUT/box_<HA>_<CELLS>_cfl<CFL>.json`` (``box_<HA>_cw<C_W>_...`` with conducting walls) with its history;
+``python -m validation.magnetoconvection_box table RECORD...`` prints the comparison and the three-mesh
+extrapolation (:func:`validation.gci.grid_convergence`). On one A100 the 96-cell runs take 1.8 minutes at Ha 100
+(steady by ``t = 40``) and 30 minutes without a field (to ``t = 400``).
 """
 
 from __future__ import annotations
@@ -67,14 +67,17 @@ def box_faces(cells: int, stretch: float = STRETCH) -> np.ndarray:
     return 0.5 * np.tanh(stretch * np.linspace(-1.0, 1.0, cells + 1)) / np.tanh(stretch)
 
 
-def box_problem(cells: int, hartmann: float, *, dt: float = 5.0e-2) -> ThermalProblem:
-    """The insulating cube on ``cells^3`` cells; ``dt`` is the largest step, ``cfl`` holds the rest."""
+def box_problem(
+    cells: int, hartmann: float, *, dt: float = 5.0e-2, conductance: float = 0.0
+) -> ThermalProblem:
+    """The cube on ``cells^3`` cells, every wall of ratio ``conductance``; ``dt`` is the largest step, ``cfl`` holds
+    the rest."""
     faces = box_faces(cells)
     nu = GRASHOF**-0.5
     wall = BoundaryCondition(NEUMANN)
     flow = ChannelProblem(
         Grid(faces, faces, faces), (wall, wall, wall), viscosity=nu, dt=dt, advection="central",
-        magnetic_field=(hartmann * nu**0.5, 0.0, 0.0),
+        magnetic_field=(hartmann * nu**0.5, 0.0, 0.0), wall_conductance=(conductance,) * 3,
     )  # fmt: skip
     alpha = nu / PRANDTL
     adiabatic = thermal_boundary("heat_flux", conductivity=alpha)
@@ -113,7 +116,8 @@ def nusselt(state, problem: ThermalProblem) -> dict[str, float]:
 
 
 def run(cells: int, hartmann: float, out: Path, *, cfl: float = 0.4, t_min: float = 40.0, t_max: float = 400.0,
-        window: float = 10.0, chunk_time: float = 0.5, wall_limit: float = 3.0e4) -> Path:  # fmt: skip
+        window: float = 10.0, chunk_time: float = 0.5, wall_limit: float = 3.0e4,
+        conductance: float = 0.0) -> Path:  # fmt: skip
     """Advance one case to a steady state and write its record and history; returns the record's path.
 
     Steady means, over the last ``window`` time units, a hot-wall Nusselt number that moved by under ``1e-5``
@@ -121,7 +125,7 @@ def run(cells: int, hartmann: float, out: Path, *, cfl: float = 0.4, t_min: floa
     ``wall_limit`` seconds. Every step's ``finite`` flag is counted: a non-finite step is not taken by the solver.
     """
     enable_x64()
-    problem = box_problem(cells, hartmann)
+    problem = box_problem(cells, hartmann, conductance=conductance)
     z = np.asarray(problem.flow.grid.centers[2])
     state = initial_thermal_state(problem, np.broadcast_to(-z, problem.flow.grid.shape))
     step = build_thermal_step(problem, dtype=jnp.float64, scheme=RK3, cfl=cfl)
@@ -159,6 +163,7 @@ def run(cells: int, hartmann: float, out: Path, *, cfl: float = 0.4, t_min: floa
             result = {
                 "cells": cells,
                 "hartmann": hartmann,
+                "conductance": conductance,
                 "grashof": GRASHOF,
                 "prandtl": PRANDTL,
                 "stretch": STRETCH,
@@ -177,7 +182,8 @@ def run(cells: int, hartmann: float, out: Path, *, cfl: float = 0.4, t_min: floa
                 "history": history,
             }
             out.mkdir(parents=True, exist_ok=True)
-            path = out / f"box_{hartmann:g}_{cells}_cfl{cfl:g}.json"
+            walls = f"_cw{conductance:g}" if conductance else ""
+            path = out / f"box_{hartmann:g}{walls}_{cells}_cfl{cfl:g}.json"
             path.write_text(json.dumps(result, indent=1) + "\n")
         if done:
             break
@@ -196,12 +202,13 @@ def observed(record: dict, start: float = 50.0) -> tuple[float, float]:
 def table(paths: list[str]) -> None:
     """Print Nu per mesh, the three-mesh extrapolation and the deviation from both reference columns."""
     records = [json.loads(Path(p).read_text()) for p in paths]
-    for hartmann in sorted({r["hartmann"] for r in records}):
+    for case in sorted({(r["hartmann"], r.get("conductance", 0.0)) for r in records}):
         rows = sorted(
-            (r for r in records if r["hartmann"] == hartmann), key=lambda r: (r["cells"], -r["cfl"])
+            (r for r in records if (r["hartmann"], r.get("conductance", 0.0)) == case),
+            key=lambda r: (r["cells"], -r["cfl"]),
         )
-        phi, ref = REFERENCES["no field" if hartmann == 0 else 0.0]
-        print(f"Ha {hartmann:g}: phi-PICT {phi}, reference {ref}")
+        phi, ref = REFERENCES["no field" if case[0] == 0 else case[1]]
+        print(f"Ha {case[0]:g}, c_w {case[1]:g}: phi-PICT {phi}, reference {ref}")
         for r in rows:
             nu, spread = observed(r)
             print(f"  {r['cells']:4d}^3 cfl {r['cfl']:g}  Nu {nu:.4f} +- {spread:.4f} (volume {r['nusselt']['volume']:.4f})  "
@@ -222,8 +229,8 @@ def main() -> None:
     if sys.argv[1] == "table":
         table(sys.argv[2:])
         return
-    cells, hartmann, out, *rest = sys.argv[1:]  # CELLS HA OUT [CFL [WALL_SECONDS]]
-    options = dict(zip(("cfl", "wall_limit"), map(float, rest)))
+    cells, hartmann, out, *rest = sys.argv[1:]  # CELLS HA OUT [CFL [WALL_SECONDS [C_W]]]
+    options = dict(zip(("cfl", "wall_limit", "conductance"), map(float, rest)))
     print(run(int(cells), float(hartmann), Path(out), **options))
 
 

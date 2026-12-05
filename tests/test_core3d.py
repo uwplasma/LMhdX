@@ -965,6 +965,226 @@ def test_two_conducting_walls_meet_in_a_charge_conserving_corner():
         assert float(jnp.max(jnp.abs(along_y + along_z))) < 1e-14 * scale
 
 
+# Thin walls on all six faces of a box: the twelve edges join two sheets each, in series, and conduct nothing along.
+
+
+def _box(c, cells=(4, 5, 6), **overrides) -> ChannelProblem:
+    faces = [tanh_faces(n, -0.5, 0.5, 1.5) for n in cells]
+    walls = (c,) * 3 if np.ndim(c) == 0 else tuple(c)
+    settings = dict(conditions=(WALL,) * 3, wall_conductance=walls, conductivity=1.3, forcing=(0.0,) * 3)
+    return _problem(Grid(*faces), **(settings | dict(magnetic_field=(3.0, 1.0, -2.0)) | overrides))
+
+
+def _wall_network(grid: Grid, c: tuple) -> tuple[np.ndarray, dict]:
+    """The charge network link by link: cells, a node per sheet element, one per edge element where two sheets meet."""
+    h, centres = grid.widths, grid.centers
+    pairs = []
+    for axis in range(3):
+        b, d = (other for other in range(3) if other != axis)
+        for p in np.ndindex(*grid.shape):
+            area, q = h[b][p[b]] * h[d][p[d]], p[:axis] + (p[axis] + 1,) + p[axis + 1 :]
+            if q[axis] < grid.shape[axis]:
+                pairs.append((p, q, area / (centres[axis][q[axis]] - centres[axis][p[axis]])))
+            for end in {0, grid.shape[axis] - 1} & {p[axis]}:
+                pairs.append((p, (axis, int(end > 0), p[b], p[d]), area / (0.5 * h[axis][end])))
+        for side, along in np.ndindex(
+            2, 2
+        ):  # the sheet conducts along one tangential axis, over the other's width
+            t, o = (b, d) if along == 0 else (d, b)
+            for i, k in np.ndindex(grid.shape[t], grid.shape[o]):
+                node = {t: i, o: k}
+                here = (axis, side, node[b], node[d])
+                if i + 1 < grid.shape[t]:
+                    node[t] = i + 1
+                    pairs.append(
+                        (
+                            here,
+                            (axis, side, node[b], node[d]),
+                            c[axis] * h[o][k] / (centres[t][i + 1] - centres[t][i]),
+                        )
+                    )
+                for end in {0, grid.shape[t] - 1} & {i}:
+                    edge = ("edge", o, k, *sorted(((axis, side), (t, int(end > 0)))))
+                    pairs.append((here, edge, c[axis] * h[o][k] / (0.5 * h[t][end])))
+    index = {node: n for n, node in enumerate(sorted({x for p in pairs for x in p[:2]}, key=str))}
+    stiffness = np.zeros((len(index),) * 2)
+    for first, second, g in pairs:
+        i, j = index[first], index[second]
+        stiffness[[i, j], [j, i]] += g
+        stiffness[[i, j], [i, j]] -= g
+    return stiffness, index
+
+
+@pytest.mark.parametrize(
+    ("c", "tolerance"), [((0.01,) * 3, 1e-12), ((50.0,) * 3, 1e-12), ((50.0, 1e-3, 1.0), 5e-9)]
+)
+def test_thin_walls_on_all_six_faces_solve_the_wall_network_exactly(c, tolerance):
+    """The fast solve against the network assembled link by link and solved densely, cells and sheets alike.
+
+    Equal ratios agree to round-off (measured 3e-14 and 2e-13); unequal ones lose digits with their contrast,
+    2.4e-9 at 5e4, which one float64 defect correction removes."""
+    problem = _box(c)
+    grid, volumes = problem.grid, problem.grid.cell_volumes()
+    source = _mean_free(problem, 5)
+    potential, walls = problem.potential_factorization().solve_with_walls(source)
+    stiffness, index = _wall_network(grid, c)
+    charge = np.zeros(len(index))
+    for p in np.ndindex(*grid.shape):
+        charge[index[p]] = float(source.data[p]) * volumes[p]
+    found = np.linalg.lstsq(stiffness, charge, rcond=None)[0]
+    cells = np.array([found[index[p]] for p in np.ndindex(*grid.shape)]).reshape(grid.shape)
+    gauge = np.sum(volumes * cells) / np.sum(volumes)
+    scale = np.max(np.abs(cells - gauge))
+    np.testing.assert_allclose(potential.data, cells - gauge, atol=tolerance * scale)
+    for axis, side in np.ndindex(3, 2):
+        b, d = (other for other in range(3) if other != axis)
+        sheet = np.asarray(walls[axis].data).take(-side, axis=axis)
+        exact = [
+            [found[index[(axis, side, i, k)]] for k in range(grid.shape[d])] for i in range(grid.shape[b])
+        ]
+        np.testing.assert_allclose(sheet, np.asarray(exact) - gauge, atol=tolerance * scale)
+
+
+@pytest.mark.parametrize("walls", [(False, True, True), (True, True, True)])
+def test_thin_wall_second_derivatives_agree_in_every_mode_with_differences_of_the_gradient(walls):
+    """The implicit solve differentiates at every order: ``d x = A^-1 (d b - dA x)`` again on its own tangent."""
+    from hartmax.poisson import fast_diagonal_thin_wall_poisson
+
+    grid = Grid(*[tanh_faces(n, -0.5, 0.5, 1.5) for n in (6, 7, 8)])
+    volumes, generator = grid.cell_volumes(), np.random.default_rng(0)
+    source = generator.normal(size=grid.shape)
+    source = Field(jnp.asarray(source - np.sum(volumes * source) / np.sum(volumes)), (CENTER,) * 3, grid)
+    weight = jnp.asarray(generator.normal(size=grid.shape))
+
+    def objective(c):
+        conductance = tuple(c if walled else 0.0 for walled in walls)
+        potential = fast_diagonal_thin_wall_poisson(grid, (WALL,) * 3, conductance).solve(source).data
+        return jnp.sum(weight * potential) + 0.3 * jnp.sum(potential**2)
+
+    # Compiled, as a run differentiates: eagerly, each differentiated primitive is a jitted function of its own.
+    gradient = jax.jit(jax.grad(objective))
+    hessians = [jax.jit(jax.grad(jax.grad(objective))), jax.jit(jax.jacfwd(jax.jacfwd(objective)))]
+    hessians.append(jax.jit(jax.jacfwd(jax.grad(objective))))
+    for c in (0.01, 50.0):
+        modes = [hessian(c) for hessian in hessians]
+        difference = (gradient(1.001 * c) - gradient(0.999 * c)) / (0.002 * c)
+        # Measured: modes within 7e-12 of each other, the differences within 2e-6 (their own truncation).
+        np.testing.assert_allclose(modes[1:], modes[0], rtol=1e-10)
+        assert float(modes[0]) == pytest.approx(float(difference), rel=1e-5)
+
+
+def test_a_closed_box_keeps_its_charge_operator_symmetric_and_solves_in_float64_only():
+    """``W A`` symmetric for the measure of the unknowns; float32 and mixed precision refused (conditioning ~ c/h)."""
+    from hartmax.poisson import fast_diagonal_thin_wall_poisson
+
+    grid = Grid(*[tanh_faces(n, -0.5, 0.5, 1.5) for n in (3, 4, 5)])
+    factorization = fast_diagonal_thin_wall_poisson(grid, (WALL,) * 3, (50.0, 1e-3, 1.0))
+    shape = tuple(len(weight) for weight in factorization.weights)
+    size = int(np.prod(shape))
+    columns = np.asarray(jax.vmap(factorization._apply)(jnp.eye(size).reshape(size, *shape))).reshape(
+        size, size
+    )
+    stiffness = factorization._measure().reshape(-1)[:, None] * columns.T
+    # Measured 1.2e-16; with the corner's link one way only it was 100 % of the entry, and mixed precision diverged.
+    assert np.max(np.abs(stiffness - stiffness.T)) < 1e-13 * np.max(np.abs(stiffness))
+    data = jnp.zeros(shape)
+    with pytest.raises(ValueError, match="float64"):
+        factorization._solve_data(data.astype(jnp.float32))
+    with pytest.raises(ValueError, match="float64"):
+        dataclasses.replace(factorization, precision="mixed")._solve_data(data)
+
+
+def test_thin_walls_on_all_six_faces_converge_at_second_order_on_cells_sheets_and_edges():
+    """``phi`` a product of cosines, with the sources its sheets and edges need: ``lap_t phi - d_n phi / c`` on a
+    sheet, ``-(d_n1 phi + d_n2 phi) / c`` on an edge (Kirchhoff with no conduction along it)."""
+    wave, phase, c = np.array([2.1, 1.7, 2.6]), np.array([0.3, -0.4, 0.2]), 0.1
+    errors = []
+    for n in (6, 12, 24):
+        problem = _box(c, (n, n, n))
+        nodes = [np.concatenate([f[:1], 0.5 * (f[1:] + f[:-1]), f[-1:]]) for f in problem.grid.faces]
+        mesh = np.meshgrid(*nodes, indexing="ij")
+        exact = np.prod([np.cos(k * x + s) for k, x, s in zip(wave, mesh, phase, strict=True)], axis=0)
+        outward = [np.select([x == x.min(), x == x.max()], [-1.0, 1.0], 0.0) for x in mesh]
+        normal = [
+            o * exact * -k * np.tan(k * x + s) for o, k, x, s in zip(outward, wave, mesh, phase, strict=True)
+        ]
+        walls = sum(o != 0.0 for o in outward)
+        sheet = sum(
+            (o != 0.0) * (-(np.sum(wave**2) - k**2) * exact - g / c) for o, k, g in zip(outward, wave, normal)
+        )
+        data = np.select(
+            [walls == 0, walls == 1, walls == 2], [-np.sum(wave**2) * exact, sheet, -sum(normal) / c]
+        )
+        found = np.asarray(problem.potential_factorization()._solve_data(jnp.asarray(data)))
+        volumes, inner = problem.grid.cell_volumes(), (slice(1, -1),) * 3
+        error = np.abs(found - exact - np.sum(volumes * (found - exact)[inner]) / np.sum(volumes))
+        errors.append([error[inner].max(), error[walls == 1].max(), error[walls == 2].max()])
+    # Measured 1.96, 1.98 and 1.99 over the last two levels (cells, sheets, edges); 2.00 on uniform cells.
+    assert np.all(np.log2(np.divide(errors[1], errors[2])) > 1.9), errors
+
+
+def test_thin_walls_on_all_six_faces_conserve_charge_and_power_and_meet_their_limits():
+    """Charge per cell and into the walls, the ohmic identity with the wall power, both limits, and the derivative."""
+    from hartmax.core3d import _motional, energy_budget, face_currents
+    from hartmax.poisson import fast_diagonal_poisson
+
+    def velocity(problem):  # random, with no flow through the walls
+        keys = jax.random.split(jax.random.PRNGKey(2), 3)
+        faces = [face_gradient(_mean_free(problem, 0), axis, WALL) for axis in range(3)]
+        return tuple(
+            f.replace_data(jax.random.normal(key, f.shape).at[(slice(None),) * a + ([0, -1],)].set(0.0))
+            for a, (key, f) in enumerate(zip(keys, faces))
+        )
+
+    insulating = _box(0.0)
+    u = velocity(insulating)
+    for c in (0.01, 50.0):
+        problem = _box(c)
+        _, currents, _ = face_currents(u, problem)
+        scale = max(float(jnp.max(jnp.abs(j.data))) for j in currents)
+        into = sum(
+            float(
+                jnp.sum(
+                    sign
+                    * j.data.take(end, axis=a)
+                    * jnp.asarray(problem.grid.face_areas(a)).take(end, axis=a)
+                )
+            )
+            for a, j in enumerate(currents)
+            for end, sign in ((0, -1.0), (-1, 1.0))
+        )
+        assert (
+            float(jnp.max(jnp.abs(divergence(currents).data))) < 1e-12 * scale and abs(into) < 1e-14 * scale
+        )
+        budget = energy_budget(u, problem)
+        assert abs(float(budget.ohmic_defect)) < 1e-14 * float(budget.scale) and float(budget.wall) > 0.0
+    # A vanishing ratio is the insulating box, linearly; a large one the box of equipotential walls, as 1/c.
+    potential = face_currents(u, insulating)[0].data
+    faint = [face_currents(u, _box(c))[0].data - potential for c in (1e-4, 1e-5)]
+    # Measured 1.5e-3: the second-order term at c = 1e-4.
+    assert float(jnp.max(jnp.abs(faint[0] - 10.0 * faint[1]))) < 3e-3 * float(jnp.max(jnp.abs(faint[0])))
+    source = divergence(_motional(u, insulating)[3])
+    grounded = (
+        fast_diagonal_poisson(insulating.grid, (BoundaryCondition("dirichlet"),) * 3).solve(source).data / 1.3
+    )
+    grounded = grounded - jnp.sum(jnp.asarray(insulating.grid.cell_volumes()) * grounded) / np.sum(
+        insulating.grid.cell_volumes()
+    )
+    gaps = [float(jnp.max(jnp.abs(face_currents(u, _box(c))[0].data - grounded))) for c in (1e4, 1e5)]
+    assert 9.9 < gaps[0] / gaps[1] < 10.1 and gaps[1] < 1e-5 * float(jnp.max(jnp.abs(grounded)))
+
+    # Reverse mode in the ratio and the field's strength, against central differences.
+    problem = _box(0.2)
+
+    def joule(c, strength):
+        phi, currents, _ = face_currents(u, problem.with_walls((c, c, c)), field_scale=strength)
+        return sum(jnp.sum(j.data**2) for j in currents) + jnp.sum(phi.data * phi.data[::-1])
+
+    slopes, compiled = jax.jit(jax.grad(joule, argnums=(0, 1)))(0.2, 1.0), jax.jit(joule)
+    for slope, shifted in zip(slopes, (lambda e: compiled(0.2 + e, 1.0), lambda e: compiled(0.2, 1.0 + e))):
+        assert float(slope) == pytest.approx(float(shifted(1e-4) - shifted(-1e-4)) / 2e-4, rel=1e-6)
+
+
 def test_the_thin_wall_solve_is_not_slower_than_the_krylov_route():
     """Warm and compiled at Ha 100 on 48^2, against GMRES on the first-order closure it replaced.
 
