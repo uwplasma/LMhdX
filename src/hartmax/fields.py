@@ -61,8 +61,23 @@ def primal(value, what: str) -> float:
         ) from error
 
 
+def abstract(value) -> bool:
+    """Whether a leaf is traced with no value on the host (under :func:`jax.vmap` or :func:`jax.jit`)."""
+    try:
+        concrete_or_error(None, value)
+    except jax.errors.ConcretizationTypeError:
+        return True
+    return False
+
+
 def split(value, what: str) -> tuple[float, object]:
-    """Return ``(reference, scale)`` of a leaf: its host value, and the factor that restores its derivative."""
+    """Return ``(reference, scale)`` of a leaf: its host value, and the factor that restores its derivative.
+
+    An abstract leaf (under :func:`jax.vmap` or :func:`jax.jit`) has no host value: the reference is one and the
+    scale is the leaf, which a run in time takes as an argument (:func:`hartmax.core3d.advance`).
+    """
+    if abstract(value):
+        return 1.0, value
     reference = primal(value, what)
     if not is_traced(value):
         return reference, 1.0

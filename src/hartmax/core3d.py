@@ -638,9 +638,10 @@ class ChannelProblem:
         """Return the damping rates the stage takes implicitly: :attr:`damping_rates`, or zeros when explicit."""
         return (0.0, 0.0, 0.0) if self.magnetic_damping == "explicit" else self.damping_rates
 
-    def _check_explicit_damping(self, dt) -> None:
-        """Refuse an explicit Lorentz force at a step ``dt`` whose ``dt * sigma B^2 / rho`` is 2 or more."""
-        if self.magnetic_damping == "explicit" and (product := float(dt) * max(self.damping_rates)) >= 2:
+    def _check_explicit_damping(self, dt, scale=1.0) -> None:
+        """Refuse an explicit Lorentz force at a step ``dt`` whose ``dt * sigma (scale B)^2 / rho`` is 2 or more."""
+        rate = max(self.damping_rates) * float(scale) ** 2
+        if self.magnetic_damping == "explicit" and (product := float(dt) * rate) >= 2:
             raise ValueError(
                 f"an explicit Lorentz force needs dt * sigma B^2 / rho under 2, got {product:.3g}"
             )
@@ -1715,6 +1716,7 @@ def advance(
     dt: float | jnp.ndarray | None = None,
     cfl: float | None = None,
     statistics: dict | bool = False,
+    field_scale: float | jnp.ndarray = 1.0,
 ) -> Trajectory:
     """Run ``steps`` steps of ``scheme`` as one compiled scan, from ``time``.
 
@@ -1738,6 +1740,9 @@ def advance(
     run's ``Trajectory.statistics`` continues the integral, so a run in chunks is the run in one. The sums are
     plain ``dt``-weighted sums in the state's dtype and a covariance is ``E[ab] - E[a]E[b]``, so use float64 where
     a variance is far below its mean squared. The integral starts with the run, at its first step.
+    ``field_scale`` multiplies the field, and the damping by its square, as an argument on the ``dt`` path: a sweep
+    over the field under :func:`jax.vmap` is one program. A traced scale's explicit Lorentz force cannot be checked: a
+    member over the bound ends non-finite, which the run reports, instead of raising.
 
     The compiled run is kept per problem, ``steps``, factorizations, ``scheme``, ``checkpoint`` and
     ``cfl``: a restart in chunks compiles once, and only the state, the time and ``dt`` are
@@ -1749,10 +1754,10 @@ def advance(
     if cfl is not None and problem.advection != "off" and not scheme.limit:
         raise ValueError("central transport is unstable under this scheme at every step; use RK3")
     velocity = zero_velocity(problem) if velocity is None else velocity
-    dynamic = dt is not None or cfl is not None
+    dynamic = dt is not None or cfl is not None or is_traced(field_scale) or float(field_scale) != 1.0
     dt = problem.dt if dt is None and dynamic else dt
-    if dt is not None and not is_traced(dt):
-        problem._check_explicit_damping(dt)
+    if dt is not None and not is_traced(dt, field_scale):
+        problem._check_explicit_damping(dt, field_scale)
     kept = force is None
     try:
         hash(problem)
@@ -1765,7 +1770,7 @@ def advance(
     if statistics is True:
         zero = jnp.zeros((), velocity[0].dtype)
         statistics = jax.tree.map(jnp.zeros_like, plane_averages(velocity, problem)) | {"time": zero}
-    return run(velocity, time, pressure, dt, statistics or None)
+    return run(velocity, time, pressure, dt, statistics or None, field_scale)
 
 
 def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoint, dynamic=False, cfl=None):
@@ -1773,7 +1778,7 @@ def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoin
     factorization = problem.factorization() if factorization is None else factorization
     limit = None if cfl is None or problem.advection == "off" else cfl * scheme.limit
 
-    def single(carry, _):
+    def single(carry, _, scale=1.0):
         velocity, pressure, potential, now, largest, good, sums = carry
         if largest is None:
             updated, pressure, potential, solves = _step(
@@ -1788,7 +1793,7 @@ def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoin
 
             def taken():
                 out = _step(
-                    velocity, problem, factorization, viscous, scheme, force, now, pressure, (dt, 1.0, None)
+                    velocity, problem, factorization, viscous, scheme, force, now, pressure, (dt, scale, None)
                 )
                 return (*out[:3], (out[3][0].astype(jnp.int32), out[3][1].astype(now.dtype)))
 
@@ -1807,7 +1812,7 @@ def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoin
             )
         return (updated, pressure, potential, now, largest, good, sums), history
 
-    def run(velocity, time, pressure=None, dt=None, sums=None):
+    def run(velocity, time, pressure=None, dt=None, sums=None, scale=1.0):
         # The last pressure and potential ride in the carry: stacked as scan outputs they cost two
         # cell fields per step (3.1 GiB over 100 steps at 128^3 in float64) to return the last one.
         real = velocity[0].dtype
@@ -1815,7 +1820,8 @@ def _trajectory(problem, steps, factorization, viscous, scheme, force, checkpoin
         largest = jnp.asarray(dt, real) if dynamic else None
         start = (velocity, cell if pressure is None else pressure, cell, jnp.asarray(time, real), largest)
         start = (*start, jnp.asarray(True), sums)
-        body = jax.checkpoint(single) if checkpoint else single
+        body = functools.partial(single, scale=jnp.asarray(scale, real))
+        body = jax.checkpoint(body) if checkpoint else body
         (final, pressure, potential, now, *_, sums), history = jax.lax.scan(
             body, start, xs=None, length=steps
         )

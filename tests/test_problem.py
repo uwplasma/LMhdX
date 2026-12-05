@@ -7,6 +7,7 @@ remainders, central differences and the JVP/VJP pairing.
 """
 
 import dataclasses
+import inspect
 import os
 import subprocess
 import sys
@@ -867,3 +868,179 @@ def test_a_heated_rk3_run_holds_the_smaller_of_the_two_courant_limits_and_euler_
     assert all(np.allclose(whole[k], parts[k], rtol=1e-12, atol=1e-14) for k in whole)
     dropped = hartmax.solve(new, dataclasses.replace(counted, statistics=False), start=half.state)
     assert "statistics" not in dropped.fields
+
+
+# hartmax.ensemble: members over devices. In process there is one CPU device, a plain vmap; four are forced in a child.
+_BOX = Grid(axis(8, 0.0, 2.0), axis(8, 0.0, 2.0), axis(8, -1.0, 1.0))
+_RUN = Solver(method="euler", dt=0.01, steps=4)
+
+
+def _channel(strength):
+    field = Uniform(strength=strength, direction=(0.0, 0.0, 1.0))
+    return Problem(
+        _BOX, bc=("periodic", "periodic", "wall"), B=field, forcing=(1.0, 0.0, 0.0), advection="limited"
+    )
+
+
+def _worst(found, serial) -> float:
+    pairs = zip(jax.tree.leaves(found), jax.tree.leaves(serial), strict=True)
+    return max(float(np.max(np.abs(np.asarray(a) - np.asarray(b)))) for a, b in pairs)
+
+
+def _velocity(problem):
+    return hartmax.solve(problem, _RUN).velocity
+
+
+def test_an_ensemble_of_field_strengths_is_the_serial_loop_with_its_gradient():
+    """The strength is an argument of the run in time, so a Hartmann sweep is one program; its members match the
+    loop, which builds each member's factorization at its own field, to 3e-16, and so does the gradient."""
+    strengths = [1.0, 3.5]
+    serial = [_velocity(_channel(b)) for b in strengths]
+    found = hartmax.ensemble(_velocity, [_channel(jnp.asarray(b)) for b in strengths])
+    assert found[0].data.shape == (2, *serial[0][0].data.shape)
+    assert _worst(found, jax.tree.map(lambda *m: jnp.stack(m), *serial)) < 1e-14
+    one = hartmax.ensemble(_velocity, [_channel(jnp.asarray(3.5))])  # one member
+    assert _worst(one, jax.tree.map(lambda u: u[None], serial[1])) < 1e-14
+
+    def energy(scale, members):
+        return sum(jnp.sum(u.data**2) for u in members(scale))
+
+    batched = jax.grad(energy)(
+        1.0, lambda s: hartmax.ensemble(_velocity, [_channel(s * b) for b in strengths])
+    )
+    looped = jax.grad(energy)(1.0, lambda s: [u for b in strengths for u in _velocity(_channel(s * b))])
+    assert float(batched) == pytest.approx(float(looped), rel=1e-12)
+    loop = lambda s: float(energy(s, lambda t: [u for b in strengths for u in _velocity(_channel(t * b))]))  # noqa: E731
+    assert float(batched) == pytest.approx((loop(1.0 + 1e-5) - loop(1.0 - 1e-5)) / 2e-5, rel=1e-7)
+
+
+def test_ensembles_of_a_duct_a_heated_box_and_q2d_meet_their_serial_runs():
+    """One family each: a closed duct's steady Stokes flow over field strengths and Hartmann-wall conductances, a box
+    walled on every axis heated at different rates, and Q2D at different Hartmann frictions."""
+    steady = duct(20.0, 32)
+    strengths = [10.0, 20.0, 40.0]
+    member = lambda b: steady.replace(B=Uniform(strength=b, direction=(0.0, 1.0, 0.0)))  # noqa: E731
+    rate = lambda p: hartmax.solve(p).flow_rate  # noqa: E731
+    flows = hartmax.ensemble(rate, [member(jnp.asarray(b)) for b in strengths])
+    assert np.allclose(flows, [rate(member(b)) for b in strengths], rtol=1e-11, atol=0)
+    hunt = lambda c: steady.replace(bc=("periodic", Wall(c, conducting=True), "wall"))  # noqa: E731
+    flows = hartmax.ensemble(rate, [hunt(jnp.asarray(c)) for c in (0.01, 0.1)])
+    assert np.allclose(flows, [rate(hunt(c)) for c in (0.01, 0.1)], rtol=1e-11, atol=0)
+    flux = Wall(heat_flux=0.0)
+    box = Problem(_BOX, bc=(flux, flux, Sides(Wall(temperature=0.0), flux)), B=Uniform(0.0, 0.0, 2.0))
+    heated = lambda q: box.replace(thermal=Thermal(1.0, 0.1, 0.0, 0.5, (0.0, 0.0, -1.0), heat_source=q))  # noqa: E731
+    warm = lambda p: hartmax.solve(p, _RUN).temperature.data  # noqa: E731
+    sources = [0.5, 1.0, 2.0]
+    found = hartmax.ensemble(warm, [heated(jnp.asarray(q)) for q in sources])
+    assert _worst(found, jnp.stack([warm(heated(q)) for q in sources])) < 1e-14
+    plane = q2d(shape=(16, 16))
+    swirl = lambda p: hartmax.solve(p, Solver(dt=0.01, steps=10)).vorticity  # noqa: E731
+    frictions = [0.05, 0.1, 0.2]
+    found = hartmax.ensemble(
+        swirl, [dataclasses.replace(plane, hartmann_friction=jnp.asarray(f)) for f in frictions]
+    )
+    assert (
+        _worst(found, jnp.stack([swirl(dataclasses.replace(plane, hartmann_friction=f)) for f in frictions]))
+        < 1e-14
+    )
+
+
+def test_a_member_that_ends_non_finite_is_its_own_result():
+    base = _channel(2.0)
+    starts = [hartmax.core3d.zero_velocity(channel_kernel(base)[0]) for _ in range(3)]
+    starts[1] = (starts[1][0].replace_data(starts[1][0].data.at[2, 2, 2].set(jnp.nan)), *starts[1][1:])
+    run = lambda start: hartmax.solve(base, _RUN, start=start)  # noqa: E731
+    found = hartmax.ensemble(lambda s: (run(s).velocity, run(s).history["finite"]), starts)
+    assert np.asarray(found[1][:, -1]).tolist() == [True, False, True]
+    assert _worst([u.data[0] for u in found[0]], run(starts[0]).velocity) < 1e-30
+
+
+def test_what_an_ensemble_cannot_take_is_refused():
+    with pytest.raises(ValueError, match="mix dtypes"):
+        hartmax.ensemble(_velocity, [_channel(jnp.asarray(1.0)), _channel(jnp.asarray(2.0, jnp.float32))])
+    with pytest.raises(ValueError, match="differ in structure"):
+        hartmax.ensemble(_velocity, [_channel(1.0), _channel(1.0).replace(viscosity=2.0)])
+    with pytest.raises(NotImplementedError, match="concrete drive"):
+        hartmax.ensemble(_velocity, [_channel(1.0).replace(forcing=(f, 0.0, 0.0)) for f in (1.0, 2.0)])
+    with pytest.raises(NotImplementedError, match="pipe's field strength"):
+        members = [pipe(10.0, 8, 8).replace(B=Uniform(strength=jnp.asarray(b))) for b in (10.0, 20.0)]
+        hartmax.ensemble(lambda p: hartmax.solve(p).flow_rate, members)
+    with pytest.raises(NotImplementedError, match="open duct's field strength"):
+        duct_ = fringe_duct(5.0, spacing=1.0, upstream=2.0, downstream=2.0, cells=8, cells_in_layer=2)
+        members = [duct_.replace(B=Fringe(jnp.asarray(b), 3.0)) for b in (5.0, 6.0)]
+        hartmax.ensemble(lambda p: hartmax.solve(p).flow_rate, members)
+    for empty in ([], jnp.zeros(0), 3.0):
+        with pytest.raises(ValueError, match="needs members"):
+            hartmax.ensemble(_velocity, empty)
+    with pytest.raises(ValueError, match="devices=2, but this process has 1"):
+        hartmax.ensemble(lambda x: x, jnp.ones(2), devices=2)
+
+
+def test_an_explicit_lorentz_force_is_checked_at_each_member_s_field():
+    """The bound ``dt sigma B^2 / rho < 2`` is the member's: a concrete scale is checked at its value, and a mapped
+    strength cannot raise, so a member past it comes back non-finite while one inside it runs."""
+    explicit = dataclasses.replace(_RUN, magnetic_damping="explicit", steps=40)
+    run = lambda p: hartmax.solve(p, explicit).history["finite"][-1]  # noqa: E731
+    with pytest.raises(ValueError, match="explicit Lorentz force"):
+        run(_channel(20.0))  # 0.01 * 20^2 = 4
+    assert np.asarray(hartmax.ensemble(run, [_channel(jnp.asarray(b)) for b in (10.0, 20.0)])).tolist() == [
+        True,
+        False,
+    ]
+    slow = dataclasses.replace(
+        explicit, dt=3.0, steps=4
+    )  # 3 * 0.2^2 = 0.12: within the bound, though 3 * 1^2 is not
+    found = hartmax.ensemble(
+        lambda p: hartmax.solve(p, slow).velocity[0].data, [_channel(jnp.asarray(b)) for b in (0.1, 0.2)]
+    )
+    assert _worst(found[0], hartmax.solve(_channel(0.1), slow).velocity[0].data) < 1e-14
+
+
+def test_an_ensemble_over_four_devices_is_the_one_device_ensemble():
+    """Four CPU devices, forced in a child process before JAX starts: five members (padded to eight), two devices,
+    chunks of one, and the gradient through the sharded map all give the one-device answer to round-off."""
+    code = """
+import json, jax, jax.numpy as jnp, numpy as np, hartmax
+from hartmax import Problem, Solver
+from hartmax.fields import Uniform
+from hartmax.grid import Grid, axis
+hartmax.enable_x64()
+grid = Grid(axis(8, 0.0, 2.0), axis(8, 0.0, 2.0), axis(8, -1.0, 1.0))
+def run(b):
+    p = Problem(grid, bc=("periodic", "periodic", "wall"), B=Uniform(strength=b, direction=(0.0, 0.0, 1.0)),
+                forcing=(1.0, 0.0, 0.0), advection="limited")
+    return hartmax.solve(p, Solver(method="euler", dt=0.01, steps=8)).velocity[0].data
+b = jnp.linspace(1.0, 3.0, 5)
+one = np.asarray(hartmax.ensemble(run, b, devices=1))
+found = {k: hartmax.ensemble(run, b, devices=d, chunk=c) for k, d, c in (("four", None, None), ("two", 2, None), ("chunk", 4, 1))}
+grad = [jax.grad(lambda s: jnp.sum(hartmax.ensemble(run, s * b, devices=d) ** 2))(1.0) for d in (1, None)]
+print(json.dumps({"devices": jax.device_count(), "grad": [float(g) for g in grad],
+    **{k: float(np.max(np.abs(np.asarray(v) - one))) for k, v in found.items()},
+    "spread": len(found["four"].sharding.device_set)}))
+"""
+    env = {**os.environ, "HARTMAX_COMPILATION_CACHE": "0"}
+    # First: XLA stops reading flags at the bare token CI's XLA_FLAGS carries.
+    env["XLA_FLAGS"] = ("--xla_force_host_platform_device_count=4 " + env.get("XLA_FLAGS", "")).strip()
+    child = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+    assert child.returncode == 0, child.stderr[-4000:]
+    found = __import__("json").loads(child.stdout.splitlines()[-1])
+    assert found["devices"] == 4 and found["spread"] == 4
+    assert max(found[k] for k in ("four", "two", "chunk")) < 1e-14
+    assert found["grad"][1] == pytest.approx(found["grad"][0], rel=1e-12)
+
+
+def test_a_held_flow_rate_under_a_field_scale_is_the_run_at_that_field():
+    """``advance(field_scale=s)`` is the run whose field is s times the problem's, a held ``flow_rate`` included: the
+    unit response that holds the flux must be taken at the scaled field. Active once ``advance`` takes ``flow_rate``."""
+    if "flow_rate" not in inspect.signature(advance).parameters:
+        pytest.skip("advance holds no flow rate on this branch")
+    conditions = (
+        BoundaryCondition(PERIODIC),
+        BoundaryCondition(NEUMANN),
+        BoundaryCondition(NEUMANN),
+    )  # a duct
+    kernel = lambda b: ChannelProblem(_BOX, conditions, magnetic_field=(0.0, b, 0.0), viscosity=0.1, dt=0.01)  # noqa: E731
+    held = dict(dt=0.01, flow_rate=2.0)
+    for scale in (3.0, jnp.asarray(3.0)):
+        found = jax.jit(lambda s: advance(kernel(1.0), 6, field_scale=s, **held).velocity)(scale)
+        assert _worst(found, advance(kernel(3.0), 6, **held).velocity) < 1e-12

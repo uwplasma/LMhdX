@@ -26,7 +26,7 @@ import numpy as np
 
 from .axial import axial_faces, open_duct
 from .core3d import ChannelProblem
-from .fields import Fringe, Func, Table, Uniform, host, is_traced, primal, pytree
+from .fields import Fringe, Func, Table, Uniform, abstract, host, is_traced, primal, pytree
 from .grid import DIRICHLET, NEUMANN, PERIODIC, BoundaryCondition, Grid, axis
 from .pipe import pipe_grid
 from .q2d import make_q2d_case
@@ -307,6 +307,8 @@ def _static(value, wall: Wall | None, carried: bool) -> float:
         return float(value)
     what = (
         "a wall number (declare a conductance with Wall(..., conducting=True) to differentiate it under jit)"
+        if carried
+        else "a wall number, which this solve takes at its value (only a periodic Stokes duct maps one)"
     )
     if wall is not None and not wall.conducting and not primal(value, what) > 0.0:
         raise ValueError(
@@ -379,6 +381,10 @@ def channel_kernel(problem: Problem, dt: float = 1.0, precision: str = "state", 
                     for pair in pairs
                 )
     field, scale = problem.B.sample(problem.grid)
+    if any(isinstance(entry, Open) for entry in problem.bc) and abstract(scale):
+        raise NotImplementedError(
+            "an open duct's field strength is set up on the host: close over it under vmap or jit"
+        )
     peak = np.max(np.abs(field.components), axis=(1, 2, 3)) if hasattr(field, "components") else np.abs(field)
     # An inflow-outflow duct has no mean current to remove, and u_x B_across would drive one along a periodic axis.
     if isinstance(problem.bc[0], Open) and any(

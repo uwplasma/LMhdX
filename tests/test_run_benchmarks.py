@@ -212,3 +212,13 @@ def test_device_benchmark_discards_warmups_and_pools_alternating_runs(tmp_path):
     with pytest.raises(SystemExit) as error:
         runner.main(["--combine", str(paths[0]), str(paths[2]), "--output", str(output)])
     assert error.value.code == 2
+
+
+def test_the_ensemble_case_times_a_sweep_and_checks_it_against_solve():
+    import jax
+
+    from scripts.run_benchmarks import _ensemble_case
+
+    entry = _ensemble_case(jax, 8, 2, 1, warmups=0, members=3)
+    assert entry["accepted"] and entry["devices"] == 1 and entry["members"] == 3
+    assert entry["serial_max_relative_difference"] < 1e-12

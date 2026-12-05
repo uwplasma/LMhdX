@@ -17,6 +17,7 @@ __all__ = [
     "Solver",
     "Output",
     "solve",
+    "ensemble",
     "duct",
     "channel",
     "fringe_duct",
@@ -111,6 +112,7 @@ def _cache_read_unsafe() -> bool:
 _EXPORTS = {
     "enable_compilation_cache": ("hartmax._programs", "enable_compilation_cache"),
     "solve": ("hartmax.solver", "solve"),
+    "ensemble": ("hartmax.solver", "ensemble"),
     "Problem": ("hartmax.problem", "Problem"),
     "channel": ("hartmax.problem", "channel"),
     "duct": ("hartmax.problem", "duct"),

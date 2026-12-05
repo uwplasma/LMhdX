@@ -24,7 +24,7 @@ live in the module that owns their concepts.
 
 | Area | Names |
 |---|---|
-| Problems | `Problem`, `Solver`, `Output`, `solve` |
+| Problems | `Problem`, `Solver`, `Output`, `solve`, `ensemble` ([in parallel](../how_to/parallel.md)) |
 | Presets | `duct`, `channel`, `fringe_duct` (`pipe` and `q2d` are in `hartmax.problem`) |
 | Runtime | `configure`, `enable_x64`, `enable_compilation_cache`, `__version__` |
 

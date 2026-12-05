@@ -323,6 +323,58 @@ def _host_sync_case(jax, cells: int, steps: int, repeats: int, warmups: int = 2)
     }
 
 
+def _ensemble_case(
+    jax, cells: int, steps: int, repeats: int, warmups: int = 2, members: int = 16, devices=None
+):
+    """A Hartmann sweep as one :func:`hartmax.ensemble` over the process's devices, checked against :func:`hartmax.solve`.
+
+    The members are a channel (periodic x and y, walls at z = +-1) under a wall-normal field of strength 0.5 to 3, at
+    viscosity 0.02 in the Stokes limit (no transport: a throughput benchmark of the projection step, stable at any
+    step), ``cells / 0.4`` Euler steps per unit time, from one perturbed start.
+    """
+    import jax.numpy as jnp
+    import numpy as np
+
+    import hartmax
+    from hartmax.core3d import velocity_offset
+    from hartmax.fields import Uniform
+    from hartmax.grid import Field, Grid, axis
+
+    grid = Grid(axis(cells, 0.0, 2.0), axis(cells, 0.0, 2.0), axis(cells, -1.0, 1.0))
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    solver = hartmax.Solver(method="euler", dt=0.4 / cells, steps=steps, dtype=jnp.dtype(dtype).name)
+    noise = np.random.default_rng(0)
+    start = [0.05 * noise.standard_normal(grid.offset_shape(velocity_offset(a))) for a in range(3)]
+
+    def run(strength):
+        problem = hartmax.Problem(grid, ("periodic", "periodic", "wall"), viscosity=0.02,
+                                  B=Uniform(strength=strength, direction=(0.0, 0.0, 1.0)), forcing=(1.0, 0.0, 0.0))  # fmt: skip
+        velocity = tuple(Field(jnp.asarray(u, dtype), velocity_offset(a), grid) for a, u in enumerate(start))
+        found = hartmax.solve(problem, solver, start=velocity)
+        return found.velocity[0].data, found.history["finite"][-1]
+
+    strengths = jnp.linspace(0.5, 3.0, members, dtype=dtype)
+    compile_seconds, samples, (velocity, finite) = _timed(
+        jax, lambda: hartmax.ensemble(run, strengths, devices=devices), repeats, warmups
+    )
+    serial = [run(strengths[k])[0] for k in (0, members - 1)]
+    difference = max(float(jnp.max(jnp.abs(velocity[k] - s))) for k, s in zip((0, -1), serial, strict=True))
+    relative = difference / float(jnp.max(jnp.abs(velocity)))
+    timing = _timing(compile_seconds, samples, steps)
+    return {
+        "case": "core3d_ensemble",
+        "cells": cells**3,
+        "shape": [cells, cells, cells],
+        "steps": steps,
+        "members": members,
+        "devices": len(velocity.sharding.device_set),
+        **timing,
+        "seconds_per_member_step": timing["seconds_per_step"] / members,
+        "serial_max_relative_difference": relative,
+        "accepted": bool(jnp.all(finite)) and relative < (1e-12 if dtype == jnp.float64 else 1e-4),
+    }
+
+
 def _shard_case(jax, cells: int, steps: int, repeats: int, warmups: int = 2) -> dict:
     """Run the quasi-2D evolution on every device at once and see what it costs.
 
@@ -466,12 +518,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=("state", "mixed"),
         help="core3d solves in the state dtype, or float32 with float64 correction (mixed).",
     )
+    parser.add_argument("--members", type=int, default=16, help="Members of the ensemble case.")
     parser.add_argument("--output", default="", help="Where to write the JSON report.")
     arguments = parser.parse_args(argv)
 
     requested = [name.strip() for name in arguments.cases.split(",") if name.strip()]
-    if not requested or set(requested) - {"core3d", "q2d", "hostsync", "shard"}:
-        parser.error("--cases must select core3d, q2d, hostsync or shard")
+    if not requested or set(requested) - {"core3d", "q2d", "hostsync", "shard", "ensemble"}:
+        parser.error("--cases must select core3d, q2d, hostsync, shard or ensemble")
     if arguments.steps < 1 or arguments.repeats < 1 or arguments.warmups < 0:
         parser.error("--steps and --repeats must be positive and --warmups not negative")
     try:
@@ -511,11 +564,14 @@ def main(argv: list[str] | None = None) -> int:
         plan += [(_host_sync_case, core_sizes[0])]
     if "shard" in requested:
         plan += [(_shard_case, size) for size in q2d_sizes]
+    if "ensemble" in requested:
+        plan += [(_ensemble_case, size) for size in core_sizes]
     on_gpu = environment.get("platform") == "gpu"
     for builder, size in plan:
         before = _device_state(on_gpu)
         try:
             options = {"precision": arguments.precision} if builder is _core3d_case else {}
+            options |= {"members": arguments.members} if builder is _ensemble_case else {}
             entry = builder(
                 jax, size, arguments.steps, arguments.repeats, warmups=arguments.warmups, **options
             )

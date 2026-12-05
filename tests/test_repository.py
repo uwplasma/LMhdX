@@ -368,6 +368,7 @@ EXPECTED_ROOT_API = {
     "Solver",
     "Output",
     "solve",
+    "ensemble",
     "duct",
     "channel",
     "fringe_duct",
